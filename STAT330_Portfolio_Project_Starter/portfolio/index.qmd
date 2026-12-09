@@ -1,0 +1,183 @@
+---
+title: "Airfoil Self-Noise: Regression Analysis of Sound Pressure Level "
+subtitle: "Finding the biggest driver of airfoil noise to help design quieter wind turbines and aircraft."
+author: "Anna Prusse, Gracie Long, and Indiana Ivie"
+date: 12-10-2026
+description: "A regression case study using NASA wind-tunnel data to find which factor drives airfoil noise the most."
+---
+
+Airfoil noise is an issue for wind turbines near homes and for aircraft around airports. If we know which factor drives noise the most, engineers designing wind turbines, drones, and aircraft, can focus on changing that one thing to make quieter equipment without guessing.
+
+The data is a NASA data set from UC Irvine’s website. We aim to figure out how well the five predictors predict scaled-sound-pressure level (dB) and which of the factors matter most. The five predictors are frequency (Hz), attack angle (deg), chord length (m), free-stream-velocity (m/s), and displacement thickness (m). One limitation is that the span of the airfoil and the observer position were the same in every experiment, so we cannot assume our model will perform equally well for other airfoil experiments.
+
+## What the baseline shows
+
+We will start with a multiple linear regression that predicts sound pressure level from all five predictors. This is a good starting model because it’s simple, uses every predictor, and gives one coefficient per factor that we can interpret directly.
+
+```{r}
+library(tidyverse)
+library(ggplot2)
+
+airfoil <- 
+  read_tsv("../airfoil_self_noise copy.dat", 
+  col_names = c("frequency_hz", "angle_of_attack_deg", "chord_length_m", "free_stream_velocity_ms", "suction_side_thickness_m", "sound_pressure_db"),
+  show_col_types = FALSE
+  )
+
+glimpse(airfoil)
+
+names(airfoil) <- c(
+  "Frequency",
+  "Attack_angle",
+  "Chord_length",
+  "Air_velocity",
+  "Displacement_thickness",
+  "Sound_pressure"
+)
+
+baseline <- lm(Sound_pressure ~ ., data = airfoil)
+summary(baseline)
+
+round(cor(airfoil[, names(airfoil) != "Sound_pressure"]), 2)
+car::vif(baseline)
+```
+
+```{r}
+airfoil |> 
+  mutate(res = resid(baseline)) |> 
+  ggplot(aes(Frequency, res)) +
+  geom_point(alpha = 0.25) +
+  geom_smooth(method = "loess", se = FALSE, color = "red") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  scale_x_log10() +
+  labs(x = "Frequency (Hz, log scale)", 
+    y = "Residual (dB)",
+    title = "Residuals vs. Frequency")
+```
+
+Two problems keep us from ranking factors with this model. First, its errors follow a wave across frequency instead of scattering evenly around zero. Second, the coefficient for angle of attack was negative, suggesting that tilting the blade more makes it quieter. This may reflect collinearity because angle and thickness tend to increase together, so the model struggles to separate their effects.
+
+Holding the other predictors constant, each 1-degree increase in angle of attack is associated with a 0.42 dB decrease in sound pressure level.
+
+### Noise Peaks at a Frequency that Depends on Blade Size 
+
+The baseline residuals showed that frequency’s effect is not a straight line because noise is nonmonotonic. Our proposal planned log terms for frequency and velocity and a frequency times angle interaction, but that model did worse than the baseline. A log transformation alone cannot capture the shape. Instead, we used a quadratic in log frequency and interacted it with chord length and displacement thickness, so the peak could shift between blades.
+
+```{r}
+library(splines)
+
+model_q2 <- lm(Sound_pressure ~ poly(log(Frequency), 2) * (Chord_length + Displacement_thickness) + Attack_angle + Air_velocity, data = airfoil)
+
+summary(model_q2)
+anova(baseline, model_q2)
+```
+
+To check the refined model, we compared it with the baseline using a partial F-test (F = 182.76, p < 0.001). We also replotted the residuals against log frequency, and the wave seen in the baseline was no longer visible.
+
+The refined model explains almost 70% of the variation in noise (adjusted R^2 = 0.698), up from 52% for the baseline. The residual standard error drops from 4.8 to 3.8 dB. Both chord interactions and the linear frequency times thickness interaction are highly significant (p < 0.001), confirming that the frequency curve differs by blade size. The quadratic times thickness term is not significant (p = 0.83), so thickness mainly shifts the curve.
+
+This also changes the picture for the other factors. Holding frequency, blade size, and thickness constant, each extra degree of angle of attack is associated with 0.15 dB less noise. This is much smaller than the baseline’s 0.42 dB.
+
+
+### Another Method (Ridge)
+
+```{r}
+library(glmnet)
+set.seed(101)
+vif_values <- car::vif(baseline)
+vif_values 
+
+x <- model.matrix(Sound_pressure ~., data = airfoil)[, -1]
+
+ridge_cv <- cv.glmnet(x, airfoil$Sound_pressure, alpha = 0)
+
+cbind(lm = coef(baseline), ridge = as.numeric(coef(ridge_cv, s = "lambda.min")))
+ridge_cv$lambda.min
+```
+
+We checked multicollinearity because displacement thickness might overlap with other predictors, especially angle of attack. The largest variance inflation factors were for angle at 3.44 and thickness at 2.53. Both of these are moderate and below the usual cutoff of 5. To check, we also tried ridge regression, which pulls unstable coefficients toward zero, and lets cross-validation pick how much to shrink them.
+
+Ridge changed very little for our data. No coefficient moved by more than 15%, and every coefficient kept its sign. Angle shrank the most, from -0.42 to -0.36 dB per degree. Chord length, wind speed, and frequency, and thickness barely changed. This went against what we expected in our proposal, where we thought the overlap with thickness would make the coefficients unstable, but it was reassuring to confirm that it does not. This means that it’s not twisting our estimates. The angle result isn’t caused by the overlap with thickness, so we kept all five predictors in our refined model. Because angle and thickness still move together, we don’t read much into which ranks higher.
+ 
+
+## New Method (Forest - AI)
+
+```{r}
+library(ranger)
+
+set.seed(101)
+config  <- interaction(airfoil$Attack_angle, airfoil$Chord_length,
+                       airfoil$Air_velocity, drop = TRUE)
+fold_id <- sample(rep(1:10, length.out = nlevels(config)))[as.integer(config)]
+
+cv_lm <- function(formula, data, folds) {
+  pred <- numeric(nrow(data))
+  for (k in unique(folds)) {
+    fit <- lm(formula, data[folds != k, ])
+    pred[folds == k] <- predict(fit, data[folds == k, ])
+  }
+  sqrt(mean((data$Sound_pressure - pred)^2))
+}
+
+cv_rf <- function(data, folds) {
+  pred <- numeric(nrow(data))
+  for (k in unique(folds)) {
+    fit <- ranger(Sound_pressure ~ ., data = data[folds != k, ],
+                  num.trees = 500, seed = 101)
+    pred[folds == k] <- predict(fit, data[folds == k, ])$predictions
+  }
+  sqrt(mean((data$Sound_pressure - pred)^2))
+}
+
+cv_table <- tibble(
+  model = c("Baseline linear", "Best regression (model_q2)", "Random forest"),
+  cv_rmse = c(cv_lm(Sound_pressure ~ ., airfoil, fold_id),
+              cv_lm(formula(model_q2), airfoil, fold_id),
+              cv_rf(airfoil, fold_id))
+)
+cv_table
+
+airfoil_z <- airfoil |> mutate(across(-Sound_pressure, ~ as.numeric(scale(.x))))
+reg_imp <- abs(coef(lm(Sound_pressure ~ ., data = airfoil_z))[-1])
+
+rf_full <- ranger(Sound_pressure ~ ., data = airfoil, num.trees = 500,
+                  importance = "permutation", seed = 101)
+rf_imp <- ranger::importance(rf_full)
+
+imp_table <- tibble(
+  predictor  = names(reg_imp),
+  reg_coef   = as.numeric(reg_imp),
+  reg_rank   = rank(-reg_imp),
+  rf_imp     = as.numeric(rf_imp[names(reg_imp)]),
+  rf_rank    = rank(-rf_imp[names(reg_imp)])
+) |> arrange(reg_rank)
+imp_table
+```
+
+Our preliminary work showed the baseline linear model underfit (adjusted R² = 0.51) because of model structure, not collinearity. All VIFs were below 3.5 and ridge changed almost nothing. A quadratic in log frequency with chord and thickness interactions lowered grouped cross-validated RMSE from 4.86 dB to 3.92 dB, but we couldn't tell how much structure was still missing. With AI support, we fit a random forest on the same grouped folds as a comparator, and it reached 2.77 dB, about 30% lower, so the regression still misses some interactions or curvature. Both methods rank frequency first and air velocity last, but the forest ranks displacement thickness second versus fourth in the regression, suggesting thickness acts through nonlinear effects that the baseline cannot capture. The regression remains our main explanatory model. 
+
+Details are in the [AI-use record](ai-use.qmd).
+
+## Analysis and Conclusion
+
+Airfoil self-noise can be predicted fairly well from these five factors, and frequency matters most. Our refined regression explains about 70% of the variation, with predictions typically off by 3.8 dB, and the random forest did slightly better. Both models ranked frequency first, followed by chord length and thickness, while angle and wind speed mattered least.
+
+Almost every term is statistically significant, but not every effect is practically significant. Across the tested range, angle is associated with only about a 3.4 dB change and wind speed with about 3.6 dB, so engineers should focus on blade size and the frequencies where a blade is loudest. The biggest limitation is that every test used the same airfoil shape and setup, with only six chord lengths and four wind speeds, so results may not apply to other designs. These are associations, not proof that changing one factor will change noise by that amount. A sensible next step is to test whether these rankings hold for other airfoil shapes. Quieter airfoils start with knowing when a blade is loudest, based on frequency and blade size. For engineers designing turbines, drones, or aircraft, frequency drives airfoil noise more than anything else!
+
+## Data and code
+
+- **Data:** 
+https://archive.ics.uci.edu/dataset/291/airfoil+self+noise 
+
+Brooks, T., Pope, D., & Marcolini, M. (1989). Airfoil Self-Noise [Dataset]. UCI Machine Learning Repository. https://doi.org/10.24432/C5VW2C.
+
+- **Repository:** https://github.com/ijivie/stat330-group-project 
+
+- [AI-use record](ai-use.qmd)
+
+- **Other sources:** 
+Breiman, L. (2001). Random forests. *Machine Learning, 45*(1), 5–32. https://doi.org/10.1023/A:1010933404324 
+
+Liaw, A., & Wiener, M. (2002). Classification and regression by randomForest. *R News, 2*(3), 18–22. https://CRAN.R-project.org/package=randomForest
+
+Greenwell, B. M. (2017). pdp: An R package for constructing partial dependence plots. *The R Journal, 9*(1), 421–436.
